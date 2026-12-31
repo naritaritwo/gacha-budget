@@ -9,7 +9,7 @@ const CLOUD_META_KEY = "gachaBudgetCloudMeta_v2";
 const categories = ["月パス","バトルパス","ガチャ・石","選択券","衣装・スキン","パック","その他"];
 
 const defaultData = {
-  settings:{year:2026,annualBudget:600000,monthlyReference:50000,carryOver:true,legacyThroughMonth:8},
+  settings:{year:2026,yearMode:"auto",annualBudget:600000,monthlyReference:50000,carryOver:true,legacyThroughMonth:8},
   legacyMonthlyTotals:{1:75320,2:100670,3:41553,4:30525,5:68279,6:34822,7:41489,8:53549},
   legacyGameTotals:{
     "プリコネ":81300,"ドルフロ2":53934,"鳴潮":44636,"ゼンゼロ":39774,"ステラソラ":37622,
@@ -65,6 +65,7 @@ let currentUser = null;
 let currentPage = "home";
 let syncTimer = null;
 let syncing = false;
+let lastDefaultTxDate="",lastRenderedDay="";
 
 function clone(o){return JSON.parse(JSON.stringify(o));}
 function loadLocalData(){
@@ -241,22 +242,28 @@ window.addEventListener("offline",()=>setSyncBadge("オフライン","warn"));
 function yen(n){return "¥"+Math.round(n||0).toLocaleString("ja-JP")}
 function pct(n){return (Math.round(n*10)/10).toFixed(1)+"%"}
 function gameById(id){return data.games.find(g=>g.id===id)}
-function legacyTotal(){return Object.values(data.legacyMonthlyTotals||{}).reduce((a,b)=>a+Number(b||0),0)}
-function txInYear(year){return data.transactions.filter(t=>new Date(t.date+"T00:00:00").getFullYear()===Number(year))}
+// The original undated monthly/game summaries belong to 2026 only.
+const LEGACY_YEAR=2026;
+const japanDateFormat=new Intl.DateTimeFormat("en-CA",{timeZone:"Asia/Tokyo",year:"numeric",month:"2-digit",day:"2-digit"});
+function japanDate(now=new Date()){const parts=Object.fromEntries(japanDateFormat.formatToParts(now).map(p=>[p.type,p.value]));return parts.year+"-"+parts.month+"-"+parts.day}
+function calendarYear(now=new Date()){return Number(japanDate(now).slice(0,4))}
+function manualYear(){return data.settings.yearMode==="manual"}
+function budgetYear(){const y=Number(data.settings.year);return manualYear()&&Number.isInteger(y)&&y>=1900&&y<=9999?y:calendarYear()}
+function legacyTotal(year=budgetYear()){return Number(year)===LEGACY_YEAR?Object.values(data.legacyMonthlyTotals||{}).reduce((a,b)=>a+Number(b||0),0):0}
+function txInYear(year){return data.transactions.filter(t=>Number(String(t.date).slice(0,4))===Number(year))}
 function detailedTotal(year){return txInYear(year).reduce((s,t)=>s+Number(t.amount||0),0)}
-function spentYear(){return legacyTotal()+detailedTotal(data.settings.year)}
-function currentDateForBudget(){const n=new Date();return n.getFullYear()===Number(data.settings.year)?n:new Date(Number(data.settings.year),8,1)}
-function currentMonth(){return currentDateForBudget().getMonth()+1}
-function txInMonth(m){return txInYear(data.settings.year).filter(t=>new Date(t.date+"T00:00:00").getMonth()+1===m)}
+function spentYear(){const y=budgetYear();return legacyTotal(y)+detailedTotal(y)}
+function currentMonth(){const today=japanDate(),y=budgetYear(),cy=Number(today.slice(0,4));return y<cy?12:y>cy?1:Number(today.slice(5,7))}
+function txInMonth(m){return txInYear(budgetYear()).filter(t=>Number(String(t.date).slice(5,7))===m)}
 function monthDetailedTotal(m){return txInMonth(m).reduce((s,t)=>s+Number(t.amount||0),0)}
-function monthTotal(m){return Number((data.legacyMonthlyTotals||{})[m]||0)+monthDetailedTotal(m)}
+function monthTotal(m){return (budgetYear()===LEGACY_YEAR?Number((data.legacyMonthlyTotals||{})[m]||0):0)+monthDetailedTotal(m)}
 function annualSubscriptionCost(s){if(!s.active)return 0;if(s.cycle==="days")return Number(s.amount)*365/Number(s.cycleValue||30);if(s.cycle==="annual")return Number(s.amount)*Number(s.cycleValue||1);if(s.cycle==="monthly")return Number(s.amount)*12*Number(s.cycleValue||1);return 0}
 function annualFixed(){return data.subscriptions.filter(s=>gameById(s.gameId)?.spendingEnabled!==false).reduce((a,s)=>a+annualSubscriptionCost(s),0)}
 function avgMonthlyFixed(){return annualFixed()/12}
 function monthsRemaining(){return Math.max(1,13-currentMonth())}
 function remainingBudget(){return Number(data.settings.annualBudget)-spentYear()}
 function avgRemainingPerMonth(){return remainingBudget()/monthsRemaining()}
-function projectedYear(){const m=currentMonth(),elapsed=Math.max(1,m-1);const prev=Array.from({length:elapsed},(_,i)=>monthTotal(i+1)).reduce((a,b)=>a+b,0);const cur=monthTotal(m),future=12-m,run=cur>0?cur:avgMonthlyFixed();return prev+cur+future*Math.max(avgMonthlyFixed(),run)}
+function projectedYear(){const m=currentMonth(),elapsed=m-1;const prev=Array.from({length:elapsed},(_,i)=>monthTotal(i+1)).reduce((a,b)=>a+b,0);const cur=monthTotal(m),future=12-m,run=cur>0?cur:avgMonthlyFixed();return prev+cur+future*Math.max(avgMonthlyFixed(),run)}
 function freeRemaining(){const m=currentMonth(),remainFrac=(13-m)/12;return remainingBudget()-annualFixed()*remainFrac}
 function escapeHtml(s){return String(s??"").replace(/[&<>"']/g,m=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[m]))}
 // Keep the OS IME state unchanged. Only normalize characters entered in money fields.
@@ -282,14 +289,14 @@ function setupMoneyInputs(root=document){
   });
 }
 
-function switchPage(page,{scroll=true}={}){currentPage=page;document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===page));document.querySelectorAll(".bottom-nav button").forEach(x=>x.classList.toggle("active",x.dataset.page===page));if(scroll)window.scrollTo({top:0,behavior:"smooth"})}
+function switchPage(page,{scroll=true}={}){refreshCalendar();currentPage=page;document.querySelectorAll(".page").forEach(x=>x.classList.toggle("active",x.id===page));document.querySelectorAll(".bottom-nav button").forEach(x=>x.classList.toggle("active",x.dataset.page===page));if(scroll)window.scrollTo({top:0,behavior:"smooth"})}
 
 function renderHome(){
   const el=document.getElementById("home"),used=spentYear(),budget=Number(data.settings.annualBudget),remain=budget-used,prog=Math.max(0,Math.min(100,used/budget*100)),m=currentMonth(),mSpent=monthTotal(m),mLimit=avgRemainingPerMonth(),fixed=avgMonthlyFixed(),free=Math.max(0,mLimit-fixed),project=projectedYear();
   const recent=[...data.transactions].sort((a,b)=>b.date.localeCompare(a.date)).slice(0,5);
   el.innerHTML=`
   <div class="grid two">
-    <div class="card"><div class="eyebrow">${data.settings.year}年 年間予算</div><div class="big">${yen(remain)} <span class="muted small">残り</span></div><div class="row"><span>使用済み ${yen(used)}</span><span>${pct(used/budget*100)}</span></div><div class="progress ${used>budget?"danger":""}"><span style="width:${prog}%"></span></div><div class="muted small">年間予算 ${yen(budget)}</div></div>
+    <div class="card"><div class="eyebrow">${budgetYear()}年 年間予算</div><div class="big">${yen(remain)} <span class="muted small">残り</span></div><div class="row"><span>使用済み ${yen(used)}</span><span>${pct(used/budget*100)}</span></div><div class="progress ${used>budget?"danger":""}"><span style="width:${prog}%"></span></div><div class="muted small">年間予算 ${yen(budget)}</div></div>
     <div class="card"><div class="eyebrow">${m}月</div><div class="big">${yen(mSpent)}</div><div class="row"><span>今後の月平均上限</span><strong>${yen(mLimit)}</strong></div><div class="row"><span>固定費 月平均</span><strong>${yen(fixed)}</strong></div><div class="row"><span>自由課金の目安</span><strong>${yen(free)}</strong></div></div>
   </div>
   <div style="height:14px"></div>
@@ -307,21 +314,21 @@ function renderHistory(){
   document.getElementById("history").innerHTML=`<div class="card"><div class="row wrap"><div><h2>課金履歴</h2><div class="muted small">詳細入力した課金を表示します。</div></div><div class="form-actions"><button class="secondary" onclick="exportCSV()">CSV出力</button></div></div><div class="table-wrap"><table><thead><tr><th>日付</th><th>ゲーム</th><th>種類</th><th>商品</th><th>金額</th><th></th></tr></thead><tbody>${rows.length?rows.map(t=>`<tr><td>${t.date}</td><td>${escapeHtml(gameById(t.gameId)?.name||"")}</td><td>${escapeHtml(t.category)}</td><td>${escapeHtml(t.productName||"")}</td><td class="amount">${yen(t.amount)}</td><td><button class="danger-btn small" onclick="deleteTx('${t.id}')">削除</button></td></tr>`).join(""):`<tr><td colspan="6" class="muted">詳細履歴はまだありません。</td></tr>`}</tbody></table></div></div>`;
 }
 function renderAdd(){
-  const d=currentDateForBudget().toISOString().slice(0,10),games=data.games.filter(g=>g.status!=="retired");
+  const d=japanDate();lastDefaultTxDate=d;const games=data.games.filter(g=>g.status!=="retired");
   document.getElementById("add").innerHTML=`<div class="card"><h2>課金を登録</h2><div class="form-grid"><label>日付<input id="txDate" type="date" value="${d}"></label><label>ゲーム<select id="txGame">${games.map(g=>`<option value="${g.id}">${escapeHtml(g.name)}${g.spendingEnabled===false?"（課金停止）":""}</option>`).join("")}</select></label><label>種類<select id="txCategory">${categories.map(c=>`<option>${c}</option>`).join("")}</select></label><label>金額<input id="txAmount" type="text" data-money="1" placeholder="例: 1500"></label><label>商品名<input id="txProduct" type="text" placeholder="例: ハンタールート"></label><label>メモ<input id="txMemo" type="text" placeholder="任意"></label></div><div class="form-actions"><button class="primary" onclick="addTransaction()">登録</button><button class="secondary" onclick="openSimulationFromForm()">購入前チェック</button></div></div>`;
 }
-function gameSeries(){const sums={...(data.legacyGameTotals||{})};txInYear(data.settings.year).forEach(t=>{const n=gameById(t.gameId)?.name||"不明";sums[n]=(sums[n]||0)+Number(t.amount||0)});return Object.entries(sums).map(([name,amount])=>({name,amount})).sort((a,b)=>b.amount-a.amount)}
+function gameSeries(){const sums=budgetYear()===LEGACY_YEAR?{...(data.legacyGameTotals||{})}:{};txInYear(budgetYear()).forEach(t=>{const n=gameById(t.gameId)?.name||"不明";sums[n]=(sums[n]||0)+Number(t.amount||0)});return Object.entries(sums).map(([name,amount])=>({name,amount})).sort((a,b)=>b.amount-a.amount)}
 function bars(items,labelKey,valueKey){const max=Math.max(1,...items.map(x=>Number(x[valueKey]||0)));return items.map(x=>`<div class="bar-row"><div class="bar-head"><span>${escapeHtml(String(x[labelKey]))}${labelKey==="month"?"月":""}</span><strong>${yen(x[valueKey])}</strong></div><div class="bar-track"><div class="bar-fill" style="width:${Math.max(2,Number(x[valueKey]||0)/max*100)}%"></div></div></div>`).join("")}
 function renderAnalysis(){
   const monthly=Array.from({length:12},(_,i)=>({month:i+1,amount:monthTotal(i+1)})),games=gameSeries();
-  const sums={};categories.forEach(c=>sums[c]=0);txInYear(data.settings.year).forEach(t=>sums[t.category]=(sums[t.category]||0)+Number(t.amount||0));const cats=Object.entries(sums).map(([name,amount])=>({name,amount})).filter(x=>x.amount>0).sort((a,b)=>b.amount-a.amount);
+  const sums={};categories.forEach(c=>sums[c]=0);txInYear(budgetYear()).forEach(t=>sums[t.category]=(sums[t.category]||0)+Number(t.amount||0));const cats=Object.entries(sums).map(([name,amount])=>({name,amount})).filter(x=>x.amount>0).sort((a,b)=>b.amount-a.amount);
   document.getElementById("analysis").innerHTML=`<div class="grid two"><div class="card"><h2>月別</h2>${bars(monthly.filter(x=>x.amount>0),"month","amount")}</div><div class="card"><h2>ゲーム別</h2>${bars(games.slice(0,15),"name","amount")}</div></div><div style="height:14px"></div><div class="card"><h2>種類別（詳細入力分）</h2>${cats.length?bars(cats,"name","amount"):`<div class="muted">詳細課金を登録すると表示されます。</div>`}</div>`;
 }
 function renderSettings(){
   document.getElementById("settings").innerHTML=`
   <div class="card"><div class="row wrap"><div><h2>クラウド</h2><div class="muted small">${escapeHtml(currentUser?.email||"")}</div></div><button class="ghost" onclick="logout()">ログアウト</button></div><div class="note-box" style="margin-top:12px">同期状態は画面右上に表示されます。オフライン時は端末に保存し、再接続時にクラウドへ同期します。</div></div>
   <div style="height:14px"></div>
-  <div class="card"><h2>予算設定</h2><div class="form-grid"><label>年度<input id="setYear" type="number" value="${data.settings.year}"></label><label>年間予算<input id="setAnnual" type="number" value="${data.settings.annualBudget}"></label><label>月間基準額<input id="setMonthly" type="number" value="${data.settings.monthlyReference}"></label></div><div class="form-actions"><button class="primary" onclick="saveSettings()">保存</button></div></div>
+  <div class="card"><h2>予算設定</h2><div class="form-grid"><label>年度<input id="setYear" type="number" min="1900" max="9999" value="${budgetYear()}" ${manualYear()?"":"disabled"}></label><label>年度の選択<select id="setYearMode" onchange="document.getElementById('setYear').disabled=this.value!=='manual'"><option value="auto" ${manualYear()?"":"selected"}>自動（今年）</option><option value="manual" ${manualYear()?"selected":""}>手動（過去の年度など）</option></select></label><label>年間予算<input id="setAnnual" type="number" value="${data.settings.annualBudget}"></label><label>月間基準額<input id="setMonthly" type="number" value="${data.settings.monthlyReference}"></label></div><div class="form-actions"><button class="primary" onclick="saveSettings()">保存</button></div></div>
   <div style="height:14px"></div>
   <div class="card"><div class="row wrap"><div><h2>ゲーム</h2><div class="muted small">並べ替え・名前変更・追加・課金停止</div></div><button class="secondary" onclick="addGame()">＋ゲーム追加</button></div><div class="list game-list" style="margin-top:10px">${data.games.map((g,index)=>`<div class="list-item game-list-item ${g.spendingEnabled===false?"status-off":""}" data-game-id="${escapeHtml(g.id)}"><div class="game-info"><strong>${escapeHtml(g.name)}</strong><div class="muted small">${g.spendingEnabled===false?"課金停止":"課金可"}</div></div><div class="game-actions"><div class="reorder-controls" aria-label="${escapeHtml(g.name)}の並べ替え"><button class="ghost reorder-btn" onclick="moveGame('${g.id}',-1)" ${index===0?"disabled":""} aria-label="${escapeHtml(g.name)}を上へ" title="上へ">↑</button><button class="ghost reorder-btn" onclick="moveGame('${g.id}',1)" ${index===data.games.length-1?"disabled":""} aria-label="${escapeHtml(g.name)}を下へ" title="下へ">↓</button></div><div class="form-actions game-edit-actions"><button class="ghost" onclick="renameGame('${g.id}')">名前変更</button><button class="${g.spendingEnabled===false?"secondary":"danger-btn"}" onclick="toggleSpending('${g.id}')">${g.spendingEnabled===false?"課金再開":"課金停止"}</button></div></div></div>`).join("")}</div></div>
   <div style="height:14px"></div>
@@ -329,11 +336,23 @@ function renderSettings(){
   <div style="height:14px"></div>
   <div class="card"><h2>バックアップ</h2><div class="form-actions"><button class="secondary" onclick="exportBackup()">JSONバックアップ</button><button class="ghost" onclick="document.getElementById('jsonInput').click()">JSON復元</button><input id="jsonInput" type="file" accept=".json,application/json" style="display:none" onchange="importBackup(event)"><button class="ghost" onclick="changeCloud()">Supabase設定変更</button></div></div>`;
 }
-function renderAll({preserveScroll=false}={}){renderHome();renderHistory();renderAdd();renderAnalysis();renderSettings();setupMoneyInputs();switchPage(currentPage,{scroll:!preserveScroll})}
+function refreshCalendar(){
+  const today=japanDate();
+  if(!lastRenderedDay||today===lastRenderedDay)return;
+  lastRenderedDay=today;
+  const dateField=document.getElementById("txDate");
+  if(dateField&&dateField.value===lastDefaultTxDate){dateField.value=today;lastDefaultTxDate=today}
+  renderHome();renderAnalysis();
+  if(currentPage!=="settings")renderSettings();
+  else if(document.getElementById("setYearMode")?.value==="auto"){
+    const yearField=document.getElementById("setYear");if(yearField)yearField.value=String(calendarYear());
+  }
+}
+function renderAll({preserveScroll=false}={}){lastRenderedDay=japanDate();renderHome();renderHistory();renderAdd();renderAnalysis();renderSettings();setupMoneyInputs();switchPage(currentPage,{scroll:!preserveScroll})}
 
 function addTransaction(){const date=document.getElementById("txDate").value,gameId=document.getElementById("txGame").value,category=document.getElementById("txCategory").value,amount=Number(normalizeMoney(document.getElementById("txAmount").value)),productName=document.getElementById("txProduct").value.trim(),memo=document.getElementById("txMemo").value.trim();if(!date||!gameId||!amount||amount<0){alert("日付・ゲーム・金額を確認してください。");return}const g=gameById(gameId);if(g?.spendingEnabled===false&&!confirm(`${g.name} は「課金停止」です。それでも登録しますか？`))return;data.transactions.push({id:crypto.randomUUID?crypto.randomUUID():String(Date.now()),date,gameId,category,amount,productName,memo});markDirtyAndSave();switchPage("home")}
 function deleteTx(id){if(!confirm("この課金記録を削除しますか？"))return;data.transactions=data.transactions.filter(t=>t.id!==id);markDirtyAndSave()}
-function saveSettings(){data.settings.year=Number(document.getElementById("setYear").value);data.settings.annualBudget=Number(document.getElementById("setAnnual").value);data.settings.monthlyReference=Number(document.getElementById("setMonthly").value);markDirtyAndSave();alert("保存しました。")}
+function saveSettings(){const mode=document.getElementById("setYearMode").value,y=mode==="manual"?Number(document.getElementById("setYear").value):calendarYear();if(!Number.isInteger(y)||y<1900||y>9999){alert("年度を確認してください。");return}data.settings.yearMode=mode;data.settings.year=y;data.settings.annualBudget=Number(document.getElementById("setAnnual").value);data.settings.monthlyReference=Number(document.getElementById("setMonthly").value);markDirtyAndSave();alert("保存しました。")}
 function toggleSpending(id){const g=gameById(id);if(!g)return;g.spendingEnabled=!g.spendingEnabled;markDirtyAndSave()}
 function moveGame(id,direction){
   const from=data.games.findIndex(g=>g.id===id);
@@ -370,8 +389,8 @@ function refreshSimulation(){const a=Number(normalizeMoney(document.getElementBy
 function openSimulationFromForm(){const a=Number(normalizeMoney(document.getElementById("txAmount").value||0));if(!a)return alert("金額を入力してください。");openSimulation(a,document.getElementById("txGame").value,document.getElementById("txCategory").value)}
 
 function csvEscape(v){const s=String(v??"");return /[",\n]/.test(s)?`"${s.replaceAll('"','""')}"`:s}
-function exportCSV(){const rows=[["date","game","category","product","amount","memo"],...data.transactions.map(t=>[t.date,gameById(t.gameId)?.name||"",t.category,t.productName||"",t.amount,t.memo||""])];downloadText(`gacha-transactions-${data.settings.year}.csv`,rows.map(r=>r.map(csvEscape).join(",")).join("\n"),"text/csv;charset=utf-8")}
-function exportBackup(){downloadText(`gacha-budget-backup-${data.settings.year}.json`,JSON.stringify(data,null,2),"application/json")}
+function exportCSV(){const rows=[["date","game","category","product","amount","memo"],...data.transactions.map(t=>[t.date,gameById(t.gameId)?.name||"",t.category,t.productName||"",t.amount,t.memo||""])];downloadText(`gacha-transactions-all-years.csv`,rows.map(r=>r.map(csvEscape).join(",")).join("\n"),"text/csv;charset=utf-8")}
+function exportBackup(){downloadText(`gacha-budget-backup-${japanDate()}.json`,JSON.stringify(data,null,2),"application/json")}
 async function importBackup(ev){const f=ev.target.files[0];if(!f)return;try{const o=JSON.parse(await f.text());if(!o.settings||!o.games)throw new Error();data=o;markDirtyAndSave();alert("復元しました。クラウドへ同期します。")}catch(e){alert("読み込めませんでした。")}ev.target.value=""}
 function downloadText(name,text,type){const blob=new Blob([text],{type}),a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)}
 
@@ -384,4 +403,7 @@ document.querySelectorAll(".bottom-nav button").forEach(b=>b.addEventListener("c
 
 Object.assign(window,{switchPage,addTransaction,deleteTx,saveSettings,toggleSpending,moveGame,addGame,renameGame,toggleSub,editSubscription,addSubscriptionPrompt,openSimulation,openSimulationFromForm,refreshSimulation,exportCSV,exportBackup,importBackup,logout,changeCloud});
 
+window.addEventListener("focus",refreshCalendar);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)refreshCalendar()});
+setInterval(refreshCalendar,30000);
 boot();
